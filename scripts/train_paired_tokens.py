@@ -144,7 +144,7 @@ class PairedTask(DPLM2TrainingTask):
         opt = self.hparams.optimizer
         optimizer = torch.optim.AdamW(
             (p for p in self.model.parameters() if p.requires_grad), lr=opt.lr,
-            weight_decay=opt.weight_decay, betas=tuple(opt.betas), fused=self.device.type == "cuda",
+            weight_decay=opt.weight_decay, betas=tuple(opt.betas), foreach=True,
         )
         scheduler, options = get_scheduler(self.hparams.lr_scheduler, optimizer)
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, **options}}
