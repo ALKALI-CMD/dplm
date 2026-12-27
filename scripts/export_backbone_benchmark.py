@@ -27,8 +27,23 @@ def load_local(weights, device):
     return model.eval().requires_grad_(False).to(device)
 
 
+def load_paired(weights, checkpoint, device):
+    """Restore a local paired-token fit on the same pretrained sequence model."""
+    from train_paired_tokens import config, task_from_config
+
+    task = task_from_config(config(weights, 100000))
+    # Local Lightning metadata contains non-tensor objects. Only use trusted files.
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    task.on_load_checkpoint(state)
+    task.load_state_dict(state["state_dict"], strict=True)
+    print("restored training step", state["global_step"], flush=True)
+    model = task.model.eval()
+    model.net = model.net.merge_and_unload(safe_merge=True)
+    return model.eval().requires_grad_(False).to(device)
+
+
 def structure_ids(model, tokens):
-    """Map joint vocabulary indices to zero-based LFQ IDs and flag all incomplete attempts."""
+    """Map joint vocabulary indices to zero-based code IDs and flag all incomplete attempts."""
     code_zero = model.tokenizer._token_to_id["0000"]
     codes = tokens[:, 1:-1] - code_zero
     valid = (tokens[:, 0] == model.struct_bos_id) & (tokens[:, -1] == model.struct_eos_id)
@@ -37,8 +52,8 @@ def structure_ids(model, tokens):
 
 
 @torch.no_grad()
-def export(model, folder, lengths, samples, batch_size, steps, seed):
-    """Keep one ordered row per attempt, its sampled IDs, and its decoded N, CA, C and O atoms."""
+def export(model, folder, lengths, samples, batch_size, steps, seed, *, decode_native=True):
+    """Keep one ordered row per attempt, its sampled IDs, and optional LFQ backbone."""
     folder.mkdir(parents=True, exist_ok=False)
     random.seed(seed)
     np.random.seed(seed)
@@ -47,7 +62,7 @@ def export(model, folder, lengths, samples, batch_size, steps, seed):
     expected = [f"{i:04d}" for i in range(8192)]
     if model.tokenizer.all_tokens[36:8228] != expected:
         raise ValueError("Unexpected structure vocabulary layout")
-    settings = dict(lengths=lengths, samples=samples, batch_size=batch_size, steps=steps,
+    settings = dict(decode_native=decode_native, lengths=lengths, samples=samples, batch_size=batch_size, steps=steps,
                     seed=seed, sampling_strategy="annealing@2.0:0.1",
                     unmasking_strategy="stochastic1.0", temperature=1.0)
     (folder / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
@@ -72,17 +87,20 @@ def export(model, folder, lengths, samples, batch_size, steps, seed):
             if tokens.shape != batch.shape:
                 raise ValueError("Sampling changed the batch shape")
             ids, valid = structure_ids(model, tokens)
-            coords = torch.full((len(ids), length, 4, 3), torch.nan)
-            for j in valid.nonzero().flatten().tolist():
-                decoded = model.struct_tokenizer.detokenize(ids[j:j+1].to(device))
-                atoms = [0, 1, 2, 4]
-                bb = decoded["atom37_positions"][0, :, atoms].float().cpu()
-                if torch.isfinite(bb).all() and decoded["atom37_mask"][0, :, atoms].bool().all():
-                    coords[j] = bb
-                else:
-                    valid[j] = False
+            record = dict(output_tokens=tokens, ids=ids, valid=valid)
+            if decode_native:
+                coords = torch.full((len(ids), length, 4, 3), torch.nan)
+                for j in valid.nonzero().flatten().tolist():
+                    decoded = model.struct_tokenizer.detokenize(ids[j:j+1].to(device))
+                    atoms = [0, 1, 2, 4]
+                    bb = decoded["atom37_positions"][0, :, atoms].float().cpu()
+                    if torch.isfinite(bb).all() and decoded["atom37_mask"][0, :, atoms].bool().all():
+                        coords[j] = bb
+                    else:
+                        valid[j] = False
+                record["backbone"] = coords
             name = folder / f"batch_{length:04d}_{i:04d}.pt"
-            torch.save(dict(output_tokens=tokens, ids=ids, valid=valid, backbone=coords), name)
+            torch.save(record, name)
             count += len(ids)
             print(name.name, "valid", int(valid.sum()), "of", len(ids), "seconds",
                   round(time.monotonic() - started, 2), flush=True)
@@ -102,6 +120,11 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--seed", type=int, default=111)
+    parser.add_argument("--paired-checkpoint", type=Path,
+                        help="Trusted paired-token fit. Export IDs only for its matching decoder.")
     args = parser.parse_args()
-    export(load_local(args.weights, "cuda"), args.output, args.lengths, args.samples,
-           args.batch_size, args.steps, args.seed)
+    native = args.paired_checkpoint is None
+    model = (load_local(args.weights, "cuda") if native else
+             load_paired(args.weights, args.paired_checkpoint, "cuda"))
+    export(model, args.output, args.lengths, args.samples, args.batch_size, args.steps,
+           args.seed, decode_native=native)
