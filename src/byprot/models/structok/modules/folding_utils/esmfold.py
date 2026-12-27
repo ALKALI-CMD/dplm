@@ -7,7 +7,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import typing as T
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 import esm
@@ -16,7 +16,6 @@ import torch.nn as nn
 from esm import Alphabet
 from esm.esmfold.v1.categorical_mixture import categorical_lddt
 from esm.esmfold.v1.misc import batch_encode_sequences, collate_dense_tensors, output_to_pdb
-from esm.esmfold.v1.trunk import FoldingTrunk, FoldingTrunkConfig
 from openfold.data.data_transforms import make_atom14_masks
 from openfold.np import residue_constants
 from openfold.utils.loss import compute_predicted_aligned_error, compute_tm
@@ -24,9 +23,16 @@ from torch import nn
 from torch.nn import LayerNorm
 
 
+def _trunk_config():
+    """Load the optional fair-esm trunk only for a full ESMFold instance."""
+    from esm.esmfold.v1.trunk import FoldingTrunkConfig
+
+    return FoldingTrunkConfig()
+
+
 @dataclass
 class ESMFoldConfig:
-    trunk: T.Any = FoldingTrunkConfig()
+    trunk: T.Any = field(default_factory=_trunk_config)
     lddt_head_hid_dim: int = 128
 
 
@@ -88,6 +94,8 @@ class ESMFold(nn.Module):
         self.unk_idx = self.n_tokens_embed - 2
         self.mask_idx = self.n_tokens_embed - 1
         self.embedding = nn.Embedding(self.n_tokens_embed, c_s, padding_idx=0)
+
+        from esm.esmfold.v1.trunk import FoldingTrunk
 
         self.trunk = FoldingTrunk(**cfg.trunk)
 

@@ -10,10 +10,11 @@
 from pathlib import Path
 
 import torch
-from esm.esmfold.v1.esmfold import ESMFold
 
 
 def _load_model(model_name):
+    from esm.esmfold.v1.esmfold import ESMFold
+
     if model_name.endswith(".pt"):  # local, treat as filepath
         model_path = Path(model_name)
         model_data = torch.load(str(model_path), map_location="cpu")
