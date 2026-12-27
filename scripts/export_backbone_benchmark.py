@@ -52,7 +52,8 @@ def structure_ids(model, tokens):
 
 
 @torch.no_grad()
-def export(model, folder, lengths, samples, batch_size, steps, seed, *, decode_native=True):
+def export(model, folder, lengths, samples, batch_size, steps, seed, *, decode_native=True,
+           sampling_strategy="annealing@2.0:0.1"):
     """Keep one ordered row per attempt, its sampled IDs, and optional LFQ backbone."""
     folder.mkdir(parents=True, exist_ok=False)
     random.seed(seed)
@@ -63,7 +64,7 @@ def export(model, folder, lengths, samples, batch_size, steps, seed, *, decode_n
     if model.tokenizer.all_tokens[36:8228] != expected:
         raise ValueError("Unexpected structure vocabulary layout")
     settings = dict(decode_native=decode_native, lengths=lengths, samples=samples, batch_size=batch_size, steps=steps,
-                    seed=seed, sampling_strategy="annealing@2.0:0.1",
+                    seed=seed, sampling_strategy=sampling_strategy,
                     unmasking_strategy="stochastic1.0", temperature=1.0)
     (folder / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     started = time.monotonic()
@@ -120,6 +121,9 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--seed", type=int, default=111)
+    parser.add_argument("--sampling-strategy", choices=("annealing@2.0:0.1", "annealing@2.2:0.1"),
+                        default="annealing@2.0:0.1",
+                        help="Use the current or pre-July 2025 generation script default.")
     parser.add_argument("--paired-checkpoint", type=Path,
                         help="Trusted paired-token fit. Export IDs only for its matching decoder.")
     args = parser.parse_args()
@@ -127,4 +131,4 @@ if __name__ == "__main__":
     model = (load_local(args.weights, "cuda") if native else
              load_paired(args.weights, args.paired_checkpoint, "cuda"))
     export(model, args.output, args.lengths, args.samples, args.batch_size, args.steps,
-           args.seed, decode_native=native)
+           args.seed, decode_native=native, sampling_strategy=args.sampling_strategy)
