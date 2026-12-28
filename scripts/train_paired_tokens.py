@@ -1,42 +1,52 @@
 """Run the official DPLM-2 task on prejoined amino acid and 8192-code streams.
 
-Use pair_structure_tokens.py for the input format. No structure decoder is
-consulted at fit time. The small best checkpoint must be restored on the same
-sequence-only base, never on a pretrained model for another codebook.
+Use pair_structure_tokens.py for the input format. Launch with torchrun on
+eight GPUs for the upstream README budget (8192 positions/device, no gradient
+accumulation). No structure decoder is consulted at fit time. Restore the
+checkpoint on the same sequence-only base, never on another codebook.
 """
 
 import argparse
 import json
 import os
 import time
-from datetime import timedelta
 from pathlib import Path
 
+import hydra
 import pytorch_lightning as pl
 import numpy as np
 import pandas as pd
 import torch
-from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger
 from omegaconf import OmegaConf
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
-from byprot.datamodules.dataset.tokenized_protein import ApproxBatchSampler, SortishSampler
+from byprot.datamodules.dataset.tokenized_protein import setup_dataloader
 from byprot.datamodules.tokenized_protein_datamodule import length_cropping
 from byprot.tasks.lm.dplm2 import DPLM2TrainingTask
-from byprot.utils.lr_scheduler import get_scheduler
 from pair_structure_tokens import digest
 
 
-def config(weights, max_steps):
-    """Keep the upstream model, optimizer hyperparameters and loss settings."""
-    path = Path(__file__).resolve().parents[1] / "configs/experiment/dplm2/dplm2_650m.yaml"
-    cfg = OmegaConf.load(path)
+def config(weights, max_steps, max_tokens=8192, seed=None, data=None, output=None):
+    """Compose train.py's defaults and CLI overrides, then bind the local artifacts."""
+    root = Path(__file__).resolve().parents[1]
+    os.environ.setdefault("PROJECT_ROOT", str(root))
+    overrides = [
+        "experiment=dplm2/dplm2_650m", "name=dplm2_650m",
+        f"datamodule.max_tokens={max_tokens}", "trainer.accumulate_grad_batches=1",
+        f"trainer.max_steps={max_steps}",
+    ]
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(root / "configs")):
+        cfg = hydra.compose(config_name="config.yaml", overrides=overrides)
+    if seed is not None:
+        cfg.seed = cfg.train.seed = seed
+    if output is not None:
+        cfg.paths.log_dir = cfg.paths.ckpt_dir = str(output)
+    cfg.datamodule.data_dir = str(data) if data is not None else None
+    cfg.datamodule.csv_file = None
     cfg.datamodule.vocab_file = str(weights / "dplm2_650m")
-    cfg.datamodule.data_dir = None
     cfg.model.net.name = cfg.model.net.pretrained_model_name_or_path = str(weights / "dplm_650m")
     cfg.model.struct_tokenizer.exp_path = ""
-    cfg.trainer.max_steps = max_steps
     OmegaConf.resolve(cfg)
     return cfg
 
@@ -76,15 +86,14 @@ class PackedPairs(Dataset):
             raise ValueError("Input code out of range")
         self.reset()
 
-    def reset(self, epoch=None):
+    def reset(self, epoch=None, min_length=60):
         self.sizes = self.lengths
-        self.starts = self.offsets
         if epoch is not None:
-            frame = length_cropping(pd.DataFrame(dict(length=self.lengths)), epoch)
+            frame = length_cropping(pd.DataFrame(dict(length=self.lengths)), epoch, min_length)
             self.sizes = frame["length"].to_numpy()
-            # Upstream TokenizedProteinDataset chooses a half-open crop start.
-            rng = np.random.RandomState(epoch + 1)
-            self.starts = self.offsets + rng.randint(np.maximum(1, self.lengths - self.sizes))
+
+    def get_metadata_lens(self):
+        return self.sizes.tolist()
 
     def __len__(self):
         return len(self.lengths)
@@ -97,73 +106,58 @@ class PackedPairs(Dataset):
         matrix = np.full((2, len(indices), int(lens.max()) + 2), self.pad, dtype=np.int64)
         matrix[:, :, 0] = np.array(self.bos)[:, None]
         for i, (index, size) in enumerate(zip(indices, lens)):
-            start = self.starts[index]
+            # Match TokenizedProteinDataset.__getitem__ in the seeded worker,
+            # including an independent start when a batch is repeated by DDP.
+            extra = self.lengths[index] - size
+            start = self.offsets[index] + (np.random.choice(extra) if extra > 0 else 0)
             view = slice(start, start + size)
             matrix[0, i, 1:size + 1] = self.struct[view] + self.shift
             matrix[1, i, 1:size + 1] = self.mapping[self.aa[view]]
             matrix[:, i, size + 1] = self.eos
-        return {name: {"targets": torch.from_numpy(row)} for name, row in
-                zip(("struct_tokens", "aatype_tokens"), matrix)}
+        return {
+            name: {"targets": torch.from_numpy(row), "attention_mask": torch.from_numpy(row != self.pad)}
+            for name, row in zip(("struct_tokens", "aatype_tokens"), matrix)
+        }
 
 
 class PairedData(pl.LightningDataModule):
-    def __init__(self, folder, max_tokens):
+    def __init__(self, folder, options):
         super().__init__()
-        self.folder, self.max_tokens = folder, max_tokens
+        self.folder, self.options = folder, options
+        if options.cluster_training or options.struct_vocab_size != 8192:
+            raise ValueError("Expected individual chains and an 8k structure vocabulary")
 
     def setup(self, stage):
         model = self.trainer.lightning_module.model
         self.train = PackedPairs(self.folder, "train", model)
         self.dev = PackedPairs(self.folder, "dev", model)
-        if max(self.train.lengths.max(), self.dev.lengths.max()) > 512:
-            raise ValueError("Expected at most 512 residues")
+        if max(self.train.lengths.max(), self.dev.lengths.max()) > self.options.max_len:
+            raise ValueError("Input exceeds the configured crop limit")
+
+    def loader(self, dataset, epoch=0, max_batch_size=100):
+        loader = setup_dataloader(
+            dataset, max_tokens=self.options.max_tokens, num_workers=self.options.num_workers,
+            max_len=self.options.max_len, max_batch_size=max_batch_size, epoch=epoch,
+        )
+        # No conversion of pre-encoded integers to strings and back.
+        loader.collate_fn = dataset.collate
+        return loader
 
     def train_dataloader(self):
         epoch = self.trainer.current_epoch
-        self.train.reset(epoch)
-        sizes = self.train.sizes.tolist()
-        sampler = SortishSampler(sizes, 1000, epoch=epoch)
-        batches = ApproxBatchSampler(sampler, self.max_tokens, 800, sizes, max_len=512)
-        return DataLoader(self.train, batch_sampler=batches, collate_fn=self.train.collate, pin_memory=True)
+        self.train.reset(epoch if self.options.length_crop else None, self.options.min_crop_length)
+        return self.loader(self.train, epoch=epoch, max_batch_size=800)
 
     def val_dataloader(self):
-        # Exactly one evaluation per chain. All ranks run the same number of batches.
-        world, rank = self.trainer.world_size, self.trainer.global_rank
-        ordered = np.argsort(self.dev.lengths, kind="stable")
-        count = int(np.ceil(len(ordered) / (world * max(1, self.max_tokens // self.dev.lengths.max()))))
-        batches = [part[rank::world].tolist() for part in np.array_split(ordered, count)]
-        if any(len(batch) < 4 for batch in batches):
-            raise ValueError("Need at least four paired chains per validation minibatch")
-        return DataLoader(self.dev, batch_sampler=batches, collate_fn=self.dev.collate, pin_memory=True)
+        return self.loader(self.dev)
 
 
 class PairedTask(DPLM2TrainingTask):
     """Keep upstream masking, joint training step, validation and learning rate."""
 
-    def configure_optimizers(self):
-        opt = self.hparams.optimizer
-        optimizer = torch.optim.AdamW(
-            (p for p in self.model.parameters() if p.requires_grad), lr=opt.lr,
-            weight_decay=opt.weight_decay, betas=tuple(opt.betas), foreach=True,
-        )
-        scheduler, options = get_scheduler(self.hparams.lr_scheduler, optimizer)
-        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, **options}}
-
     def on_before_optimizer_step(self, optimizer):
         # Avoid logging a separate gradient norm for every weight on rank zero.
         pass
-
-    def on_validation_start(self):
-        devices = [self.device.index] if self.device.type == "cuda" else []
-        self.validation_rng = torch.random.fork_rng(devices=devices)
-        self.validation_rng.__enter__()
-        torch.random.default_generator.manual_seed(1024 + self.global_rank)
-        if devices:
-            torch.cuda.manual_seed(1024 + self.global_rank)
-
-    def on_validation_end(self):
-        self.validation_rng.__exit__(None, None, None)
-        self.validation_rng = None
 
     def on_save_checkpoint(self, checkpoint):
         # The frozen base is always loaded from the same local model directory.
@@ -190,9 +184,11 @@ class Progress(pl.Callback):
         keys = ("lr", "train/struct/constant_diff_loss", "train/struct/index_accuracy",
                 "val/loss", "val/struct_loss", "val/struct_index_accuracy")
         metrics = trainer.callback_metrics
-        row = {k: float(metrics[k]) for k in keys if k in metrics}
+        # The upstream checkpoint callback installs a null score before validation.
+        row = {k: float(metrics[k]) for k in keys if metrics.get(k) is not None}
         row.update(stage=stage, step=trainer.global_step, epoch=trainer.current_epoch + 1,
-                   batches=trainer.num_training_batches, elapsed=round(time.monotonic() - self.start, 2))
+                   batches=None if trainer.sanity_checking else trainer.num_training_batches,
+                   elapsed=round(time.monotonic() - self.start, 2))
         if torch.cuda.is_available():
             row["peak_bytes"] = torch.cuda.max_memory_allocated()
         print(json.dumps(row), flush=True)
@@ -202,13 +198,7 @@ class Progress(pl.Callback):
             self.report(trainer, "train")
 
     def on_validation_end(self, trainer, pl_module):
-        self.report(trainer, "dev")
-
-
-class Plateau(EarlyStopping):
-    def on_validation_end(self, trainer, pl_module):
-        if trainer.current_epoch + 1 >= 10:
-            super().on_validation_end(trainer, pl_module)
+        self.report(trainer, "sanity" if trainer.sanity_checking else "dev")
 
 
 def main():
@@ -216,39 +206,43 @@ def main():
     parser.add_argument("weights", type=Path)
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--steps", type=int, default=100000)
+    parser.add_argument("--max-tokens", type=int, default=8192)
+    parser.add_argument("--expected-global-tokens", type=int)
     parser.add_argument("--hours", type=float, required=True)
     parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
-    pl.seed_everything(args.seed, workers=True)
-    cfg = config(args.weights, args.steps)
+    output = args.output.resolve()
+    cfg = config(args.weights.resolve(), args.steps, args.max_tokens, args.seed,
+                 args.data.resolve(), output)
+    devices = int(os.environ["WORLD_SIZE"])
+    budget = devices * cfg.datamodule.max_tokens * cfg.trainer.accumulate_grad_batches
+    if args.expected_global_tokens is not None and budget != args.expected_global_tokens:
+        raise ValueError(f"Expected {args.expected_global_tokens} positions per step, got {budget}")
+    cfg.trainer.devices = devices
+    cfg.trainer.enable_progress_bar = False
+    OmegaConf.update(cfg, "trainer.max_time", {"seconds": int(args.hours * 3600)}, force_add=True)
+    cfg.train.ckpt_path = str(args.resume) if args.resume else None
+    pl.seed_everything(cfg.seed, workers=True)
+    torch.set_float32_matmul_precision("high")
     task = task_from_config(cfg)
-    data = PairedData(args.data, cfg.datamodule.max_tokens)
-    output = args.output
+    data = PairedData(args.data, cfg.datamodule)
     if int(os.environ.get("RANK", 0)) == 0:
         output.mkdir(parents=True, exist_ok=bool(args.resume))
         OmegaConf.save(cfg, output / "settings.yaml")
+        print("positions per update (budget)", budget, "seed", cfg.seed, flush=True)
         print("trainable", sum(p.numel() for p in task.parameters() if p.requires_grad), flush=True)
-    best = ModelCheckpoint(dirpath=output, filename="best", monitor="val/loss", mode="min",
-                           save_on_train_epoch_end=False, enable_version_counter=False,
-                           save_weights_only=True)
-    last = ModelCheckpoint(dirpath=output, filename="resume", save_on_train_epoch_end=True,
-                           every_n_epochs=1, enable_version_counter=False, save_top_k=1)
-    stop = Plateau("val/loss", min_delta=0.002, patience=16, check_on_train_epoch_end=False)
-    trainer = pl.Trainer(
-        accelerator="gpu", devices=int(os.environ["WORLD_SIZE"]), precision="bf16-mixed",
-        strategy="ddp_find_unused_parameters_true", gradient_clip_val=cfg.trainer.gradient_clip_val,
-        max_steps=args.steps, max_time=timedelta(hours=args.hours), max_epochs=cfg.trainer.max_epochs,
-        reload_dataloaders_every_n_epochs=1, use_distributed_sampler=False,
-        check_val_every_n_epoch=None, val_check_interval=cfg.trainer.val_check_interval,
-        num_sanity_val_steps=0, enable_progress_bar=False, enable_model_summary=False,
+    best = hydra.utils.instantiate(cfg.callbacks.model_checkpoint)
+    stop = hydra.utils.instantiate(cfg.callbacks.early_stopping)
+    trainer = hydra.utils.instantiate(
+        cfg.trainer, callbacks=[Progress(), stop, best], enable_model_summary=False,
         logger=CSVLogger(str(output), name="metrics", version="training", flush_logs_every_n_steps=1),
-        callbacks=[Progress(), stop, best, last], log_every_n_steps=100,
+        _convert_="partial",
     )
     trainer.fit(task, datamodule=data, ckpt_path=args.resume)
     if trainer.is_global_zero:
-        result = dict(step=trainer.global_step, best=str(best.best_model_path),
+        result = dict(step=trainer.global_step, best=str(best.best_model_path), last=best.last_model_path,
                       score=float(best.best_model_score), plateau=bool(stop.stopped_epoch))
         (output / "finished.json").write_text(json.dumps(result, indent=2) + "\n")
         print(result, flush=True)
