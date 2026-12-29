@@ -1,9 +1,10 @@
 """Run the official DPLM-2 task on prejoined amino acid and 8192-code streams.
 
 Use pair_structure_tokens.py for the input format. Launch with torchrun on
-eight GPUs for the upstream README budget (8192 positions/device, no gradient
-accumulation). No structure decoder is consulted at fit time. Restore the
-checkpoint on the same sequence-only base, never on another codebook.
+eight GPUs across one or more workers for the upstream README budget (8192
+positions/device, no gradient accumulation). No structure decoder is consulted
+at fit time. Restore the checkpoint on the same sequence-only base, never on
+another codebook.
 """
 
 import argparse
@@ -201,6 +202,20 @@ class Progress(pl.Callback):
         self.report(trainer, "sanity" if trainer.sanity_checking else "dev")
 
 
+def configure_workers(cfg, environment, expected_tokens):
+    """Lightning counts local devices, whereas the token budget uses all ranks."""
+    world = int(environment["WORLD_SIZE"])
+    local = int(environment.get("LOCAL_WORLD_SIZE", world))
+    if local < 1 or world < 1 or world % local:
+        raise ValueError("Expected the same positive number of processes on each worker")
+    cfg.trainer.devices = local
+    cfg.trainer.num_nodes = world // local
+    budget = world * cfg.datamodule.max_tokens * cfg.trainer.accumulate_grad_batches
+    if expected_tokens is not None and budget != expected_tokens:
+        raise ValueError(f"Expected {expected_tokens} positions per step, got {budget}")
+    return budget
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("weights", type=Path)
@@ -216,11 +231,7 @@ def main():
     output = args.output.resolve()
     cfg = config(args.weights.resolve(), args.steps, args.max_tokens, args.seed,
                  args.data.resolve(), output)
-    devices = int(os.environ["WORLD_SIZE"])
-    budget = devices * cfg.datamodule.max_tokens * cfg.trainer.accumulate_grad_batches
-    if args.expected_global_tokens is not None and budget != args.expected_global_tokens:
-        raise ValueError(f"Expected {args.expected_global_tokens} positions per step, got {budget}")
-    cfg.trainer.devices = devices
+    budget = configure_workers(cfg, os.environ, args.expected_global_tokens)
     cfg.trainer.enable_progress_bar = False
     OmegaConf.update(cfg, "trainer.max_time", {"seconds": int(args.hours * 3600)}, force_add=True)
     cfg.train.ckpt_path = str(args.resume) if args.resume else None
@@ -231,7 +242,8 @@ def main():
     if int(os.environ.get("RANK", 0)) == 0:
         output.mkdir(parents=True, exist_ok=bool(args.resume))
         OmegaConf.save(cfg, output / "settings.yaml")
-        print("positions per update (budget)", budget, "seed", cfg.seed, flush=True)
+        print("positions per update (budget)", budget, "seed", cfg.seed,
+              "workers", cfg.trainer.num_nodes, "devices per worker", cfg.trainer.devices, flush=True)
         print("trainable", sum(p.numel() for p in task.parameters() if p.requires_grad), flush=True)
     best = hydra.utils.instantiate(cfg.callbacks.model_checkpoint)
     stop = hydra.utils.instantiate(cfg.callbacks.early_stopping)
