@@ -27,11 +27,11 @@ def load_local(weights, device):
     return model.eval().requires_grad_(False).to(device)
 
 
-def load_paired(weights, checkpoint, device):
+def load_paired(weights, checkpoint, device, data=None):
     """Restore a local paired-token fit on the same pretrained sequence model."""
     from train_paired_tokens import config, task_from_config
 
-    task = task_from_config(config(weights, 100000))
+    task = task_from_config(config(weights, 100000, data=data))
     # Local Lightning metadata contains non-tensor objects. Only use trusted files.
     state = torch.load(checkpoint, map_location="cpu", weights_only=False)
     task.on_load_checkpoint(state)
@@ -47,7 +47,7 @@ def structure_ids(model, tokens):
     code_zero = model.tokenizer._token_to_id["0000"]
     codes = tokens[:, 1:-1] - code_zero
     valid = (tokens[:, 0] == model.struct_bos_id) & (tokens[:, -1] == model.struct_eos_id)
-    valid &= ((codes >= 0) & (codes < 8192)).all(dim=1)
+    valid &= ((codes >= 0) & (codes < model.struct_mask_id - code_zero)).all(dim=1)
     return codes, valid
 
 
@@ -60,8 +60,9 @@ def export(model, folder, lengths, samples, batch_size, steps, seed, *, decode_n
     np.random.seed(seed)
     torch.manual_seed(seed)
     device = next(model.net.parameters()).device
-    expected = [f"{i:04d}" for i in range(8192)]
-    if model.tokenizer.all_tokens[36:8228] != expected:
+    codes = model.struct_mask_id - 36
+    expected = [f"{i:04d}" for i in range(codes)]
+    if codes not in (4096, 8192) or model.tokenizer.all_tokens[36:-1] != expected:
         raise ValueError("Unexpected structure vocabulary layout")
     settings = dict(decode_native=decode_native, lengths=lengths, samples=samples, batch_size=batch_size, steps=steps,
                     seed=seed, sampling_strategy=sampling_strategy,
@@ -126,9 +127,13 @@ if __name__ == "__main__":
                         help="Use the current or pre-July 2025 generation script default.")
     parser.add_argument("--paired-checkpoint", type=Path,
                         help="Trusted paired-token fit. Export IDs only for its matching decoder.")
+    parser.add_argument("--paired-data", type=Path,
+                        help="Paired training directory with the matching non-default vocabulary")
     args = parser.parse_args()
+    if args.paired_data and not args.paired_checkpoint:
+        parser.error("--paired-data requires --paired-checkpoint")
     native = args.paired_checkpoint is None
     model = (load_local(args.weights, "cuda") if native else
-             load_paired(args.weights, args.paired_checkpoint, "cuda"))
+             load_paired(args.weights, args.paired_checkpoint, "cuda", data=args.paired_data))
     export(model, args.output, args.lengths, args.samples, args.batch_size, args.steps,
            args.seed, decode_native=native, sampling_strategy=args.sampling_strategy)
