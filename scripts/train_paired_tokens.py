@@ -1,4 +1,4 @@
-"""Run the official DPLM-2 task on prejoined amino acid and 8192-code streams.
+"""Run the official DPLM-2 task on prejoined amino acid and structure token streams.
 
 Use pair_structure_tokens.py for the input format. Launch with torchrun on
 eight GPUs across one or more workers for the upstream README budget (8192
@@ -30,7 +30,7 @@ from pair_structure_tokens import digest
 
 def config(weights, max_steps, max_tokens=8192, seed=None, data=None, output=None):
     """Compose train.py's defaults and CLI overrides, then bind the local artifacts."""
-    root = Path(__file__).resolve().parents[1]
+    root = Path(os.environ.get("PROJECT_ROOT", Path(__file__).resolve().parents[1]))
     os.environ.setdefault("PROJECT_ROOT", str(root))
     overrides = [
         "experiment=dplm2/dplm2_650m", "name=dplm2_650m",
@@ -46,6 +46,13 @@ def config(weights, max_steps, max_tokens=8192, seed=None, data=None, output=Non
     cfg.datamodule.data_dir = str(data) if data is not None else None
     cfg.datamodule.csv_file = None
     cfg.datamodule.vocab_file = str(weights / "dplm2_650m")
+    if data is not None:
+        manifest = json.loads((data / "manifest.json").read_text())
+        cfg.datamodule.struct_vocab_size = manifest.get("codes", 8192)
+        if cfg.datamodule.struct_vocab_size != 8192:
+            if digest(data / "vocab.txt") != manifest["vocab_sha256"]:
+                raise ValueError("Paired vocabulary checksum mismatch")
+            cfg.datamodule.vocab_file = str(data)
     cfg.model.net.name = cfg.model.net.pretrained_model_name_or_path = str(weights / "dplm_650m")
     cfg.model.struct_tokenizer.exp_path = ""
     OmegaConf.resolve(cfg)
@@ -63,7 +70,9 @@ class PackedPairs(Dataset):
 
     def __init__(self, folder, split, model):
         path = folder / f"{split}.pt"
-        info = json.loads((folder / "manifest.json").read_text())[split]
+        manifest = json.loads((folder / "manifest.json").read_text())
+        info = manifest[split]
+        codes = manifest.get("codes", 8192)
         if digest(path) != info["sha256"]:
             raise ValueError("Input checksum mismatch")
         raw = torch.load(path, map_location="cpu", weights_only=True)
@@ -76,14 +85,16 @@ class PackedPairs(Dataset):
         self.eos = (model.struct_eos_id, model.aa_eos_id)
         tokens = model.tokenizer._token_to_id
         self.shift = tokens["0000"]
-        if any(tokens[f"{i:04d}"] != self.shift + i for i in range(8192)):
-            raise ValueError("Expected sequential 8k code vocabulary")
+        if self.shift != 36 or model.struct_mask_id != self.shift + codes or len(model.tokenizer) != codes + 37:
+            raise ValueError("Model and paired data have different structure vocabularies")
+        if any(tokens[f"{i:04d}"] != self.shift + i for i in range(codes)):
+            raise ValueError("Expected a contiguous structure vocabulary")
         self.mapping = np.full(256, -1, dtype=np.int16)
         for letter in "ACDEFGHIKLMNPQRSTVWY":
             self.mapping[ord(letter)] = tokens[letter]
         if self.lengths.sum() != len(self.aa) or len(self.aa) != len(self.struct):
             raise ValueError("Input residue counts disagree")
-        if (self.mapping[np.unique(self.aa)] < 0).any() or self.struct.min() < 0 or self.struct.max() >= 8192:
+        if (self.mapping[np.unique(self.aa)] < 0).any() or self.struct.min() < 0 or self.struct.max() >= codes:
             raise ValueError("Input code out of range")
         self.reset()
 
@@ -125,8 +136,8 @@ class PairedData(pl.LightningDataModule):
     def __init__(self, folder, options):
         super().__init__()
         self.folder, self.options = folder, options
-        if options.cluster_training or options.struct_vocab_size != 8192:
-            raise ValueError("Expected individual chains and an 8k structure vocabulary")
+        if options.cluster_training or options.struct_vocab_size not in (4096, 8192):
+            raise ValueError("Expected individual chains and a 4k or 8k structure vocabulary")
 
     def setup(self, stage):
         model = self.trainer.lightning_module.model

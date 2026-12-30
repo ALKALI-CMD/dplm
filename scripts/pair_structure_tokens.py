@@ -1,4 +1,4 @@
-"""Pair a Foldseek sequence database with cached per-residue 8k structure IDs.
+"""Pair a Foldseek sequence database with cached per-residue structure IDs.
 
 Each input .pt file contains names, lengths and a flat ids tensor. Outputs store
 packed residue codes on disk, with no BOS, EOS, padding or vocabulary offsets.
@@ -32,14 +32,14 @@ def database(path):
     return path.read_bytes(), names, index
 
 
-def pair(db, source, dest, seen):
+def pair(db, source, dest, seen, codes=8192):
     raw, names, index = db
     item = torch.load(source, map_location="cpu", weights_only=True)
     ids, lengths = item["ids"], torch.as_tensor(item["lengths"], dtype=torch.long)
     if lengths.ndim != 1 or len(item["names"]) != len(lengths) or lengths.min() < 1:
         raise ValueError("Incorrect number of chains")
-    if ids.ndim != 1 or len(ids) != int(lengths.sum()) or ids.min() < 0 or ids.max() >= 8192:
-        raise ValueError("Wrong number of residues or invalid 8k token IDs")
+    if ids.ndim != 1 or len(ids) != int(lengths.sum()) or ids.min() < 0 or ids.max() >= codes:
+        raise ValueError("Wrong number of residues or invalid structure IDs")
     if ids.is_floating_point():
         raise ValueError("Expected integer structure IDs")
     sequences = bytearray()
@@ -67,14 +67,27 @@ def main():
     parser.add_argument("train", type=Path)
     parser.add_argument("dev", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--codes", type=int, default=8192, choices=(4096, 8192))
+    parser.add_argument("--base-vocab", type=Path, help="Released DPLM-2 vocab.txt for a smaller codebook")
     args = parser.parse_args()
+    if args.codes != 8192 and not args.base_vocab:
+        parser.error("A smaller codebook requires --base-vocab")
     args.output.mkdir(parents=True, exist_ok=False)
     db = database(args.database)
     report = {"database": {ext: digest(Path(f"{args.database}{ext}"))
                            for ext in ("", ".lookup", ".index")}}
+    report["codes"] = args.codes
+    if args.codes != 8192:
+        # Keep all 33 sequence tokens, three structure control tokens and the final mask.
+        original = args.base_vocab.read_text().splitlines()
+        if original[36:-1] != [f"{i:04d}" for i in range(8192)] or original[-1] != "<mask_struct>":
+            raise ValueError("Expected the released 8192-code DPLM-2 vocabulary")
+        vocab = args.output / "vocab.txt"
+        vocab.write_text("\n".join(original[:36 + args.codes] + original[-1:]) + "\n")
+        report["vocab_sha256"] = digest(vocab)
     seen = set()
     for split in ("train", "dev"):
-        report[split] = pair(db, getattr(args, split), args.output / f"{split}.pt", seen)
+        report[split] = pair(db, getattr(args, split), args.output / f"{split}.pt", seen, args.codes)
         print(split, report[split], flush=True)
     report["unused"] = len(db[1]) - len(seen)
     (args.output / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
